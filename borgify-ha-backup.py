@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
+"""
+Decrypts and decompresses Home Assistant backups, so you can deduplicate, compress and encrypt them 
+using your favourite backup solution. Don't reinvent the wheel.
+"""
 
 import argparse
-import hashlib
+import getpass
+import gzip
 import io
 import json
 import os
@@ -9,19 +14,56 @@ import shutil
 import sys
 import tarfile
 import tempfile
-import gzip
+import time
 
-# pip install pycryptodome
-from Crypto.Cipher import AES
+try:
+  import securetar
+  from securetar import InvalidPasswordError, SecureTarError, SecureTarArchive
+except ImportError:
+  print("Error: The 'securetar' library is required. Install it using:", file=sys.stderr)
+  print("  pip install securetar", file=sys.stderr)
+  sys.exit(1)
 
 DESCRIPTION = '''
 Decrypts and decompresses Home Assistant backups, so you can deduplicate, compress and encrypt them 
 using your favourite backup solution. Don't reinvent the wheel.
 '''
-EPILOG='''
+EPILOG = '''
 If you're looking for a deduplicating backup with compression and encryption support, consider
 https://borgbackup.org/
 '''
+
+
+class ProgressReader:
+  """Wraps a stream to display progress and transfer speed during reading."""
+
+  def __init__(self, stream, total_size=None, name="Processing"):
+    self.stream = stream
+    self.total_size = total_size
+    self.name = name
+    self.bytes_read = 0
+    self.start_time = time.time()
+    self.last_print = 0
+
+  def read(self, size=-1):
+    data = self.stream.read(size)
+    if data:
+      self.bytes_read += len(data)
+      now = time.time()
+      if now - self.last_print >= 0.2 or (self.total_size and self.bytes_read >= self.total_size):
+        self.last_print = now
+        elapsed = now - self.start_time
+        speed = (self.bytes_read / (1024 * 1024)) / elapsed if elapsed > 0 else 0
+        mb_read = self.bytes_read / (1024 * 1024)
+        if self.total_size and self.total_size > 0:
+          pct = (self.bytes_read / self.total_size) * 100
+          mb_total = self.total_size / (1024 * 1024)
+          sys.stdout.write(f"\r  -> {self.name}: {pct:5.1f}% [{mb_read:.1f} MB / {mb_total:.1f} MB] ({speed:.1f} MB/s)")
+        else:
+          sys.stdout.write(f"\r  -> {self.name}: [{mb_read:.1f} MB] ({speed:.1f} MB/s)")
+        sys.stdout.flush()
+    return data
+
 
 def parse_args():
   parser = argparse.ArgumentParser(description=DESCRIPTION, epilog=EPILOG)
@@ -34,180 +76,185 @@ def parse_args():
   parser.add_argument('-l', '--list', action='store_true', help='print processed archive entities')
   parser.add_argument('-c', '--compressed', action='store_true',
                       help='do not decompress subarchives')
+  parser.add_argument('-x', '--extract', dest='extract_dir', metavar='DIR',
+                      help='directly extract unencrypted contents into a directory')
   parser.add_argument('-D', '--delete', action='store_true',
                       help='remove the input archive after writing the output')
   parser.add_argument('-R', '--replace', action='store_true',
                       help='replace the input archive with the output in the end')
 
   args = parser.parse_args()
-  assert args.output or args.replace, 'Output (-o) or replace mode (-R) must be specified.'
+  assert args.output or args.replace or args.extract_dir, 'Output (-o), replace mode (-R), or extract (-x) must be specified.'
   assert not (args.delete and args.replace), 'Delete (-D) and replace (-R) are exclusive.'
   same = args.output and os.path.samefile(args.input.name, args.output.name)
   assert not same, 'Input (-i) and output (-o) cannot be the same, use replacement (-R) instead.'
 
   if args.password is None:
-    args.password = input('Encryption key: ')
-  if not args.output:
+    args.password = input('Encryption key: ').strip()
+  else:
+    args.password = args.password.strip()
+
+  if not args.output and not args.extract_dir:
     dirname, basename = os.path.split(args.input.name)
     args.output = tempfile.NamedTemporaryFile(prefix=basename + '.tmp', dir=dirname, delete=False)
   return args
 
-# AES-128 encryption as implemented by Secure Tar (https://github.com/pvizeli/securetar).
-# - Encryption key is a password hashed 100 times with SHA-256 and cropped to 128 bits.
-# - CBC mode is used, so the file is seekable. It's very useful, see below!
-# - IV is derived from a seed appended to the key and hashed like the password.
-# - IV seed is stored in the first 16 bytes or after a 32-byte header.
-# - PKCS7 padding is used at the end.
-#
-# As of January 2025, Secure Tar also errorneously applies the padding before the last block. This 
-# breaks the CRC location in GZIP files. Luckily, we can correctly read the uncompressed size and 
-# Tarfile won't cross the EOF and won't trigger the CRC check. But it's a dumpster fire.
-class AesFile:
-  SECURETAR_MAGIC = b'SecureTar\x02\x00\x00\x00\x00\x00\x00'
 
-  def __init__(self, password, file):
-    self._key = AesFile._digest(password.encode())
-    self._file = file
-    self._start = file.tell()
-    header = self._file.read(16)
-    if header == AesFile.SECURETAR_MAGIC:
-      self.size = int.from_bytes(file.read(8), 'big')
-      self._start += 32
-    else:
-      self.size = file.seek(0, os.SEEK_END) - self._start - 16
-      self.seek(-1, os.SEEK_END)
-      self.size -= self.read(1)[0]
-    self.seek(0)
+def convert_backup(args):
+  input_name = args.input.name
+  args.input.close()
 
-  def _digest(key):
-    for _ in range(100):
-      key = hashlib.sha256(key).digest()
-    return key[:16]
+  if args.extract_dir:
+    os.makedirs(args.extract_dir, exist_ok=True)
 
-  def _init(self, block):
-    self._file.seek(self._start + block * 16)
-    iv = self._file.read(16)
-    if block == 0:
-      iv = AesFile._digest(self._key + iv)
-    self._aes = AES.new(self._key, AES.MODE_CBC, iv)
-    self._buf = b''
+  output_file = args.output
+  
+  with SecureTarArchive(name=input_name, mode='r', password=args.password) as archive:
+    members = archive.tar.getmembers()
 
-  def _decrypt(self, blocks):
-    return self._aes.decrypt(self._file.read(blocks * 16))
+    # Pre-validate key on encrypted inner archives
+    for member in members:
+      if member.name.endswith(('.tar.gz', '.tar')):
+        try:
+          if not archive.validate_password(member):
+            raise InvalidPasswordError("Invalid password or corrupt member")
+        except (InvalidPasswordError, SecureTarError) as err:
+          raise RuntimeError(f"Encryption key validation failed for '{member.name}': {err}") from err
 
-  def read(self, size):
-    position = self.tell()
-    if position + size > self.size:
-      size = self.size - position
-    assert size >= 0
-    blocks = (size - len(self._buf) + 15) // 16
-    assert blocks >= 0
-    if blocks > 0:
-      self._buf += self._decrypt(blocks)
-    result = self._buf[:size]
-    self._buf = self._buf[size:]
-    return result
+    # Direct extraction mode
+    if args.extract_dir:
+      for member in members:
+        norm_name = os.path.normpath(member.name).replace('\\', '/').lstrip('./')
+        if norm_name.endswith('backup.json'):
+          f = archive.tar.extractfile(member)
+          if f:
+            manifest = json.load(f)
+            manifest['protected'] = False
+            manifest.pop('crypto', None)
+            dest = os.path.join(args.extract_dir, 'backup.json')
+            with open(dest, 'w', encoding='utf-8') as out_f:
+              json.dump(manifest, out_f, indent=2)
+            if args.list:
+              print(f"Extracted {member.name} -> {dest}")
+        elif member.name.endswith(('.tar.gz', '.tar')):
+          subfolder = os.path.splitext(os.path.splitext(norm_name)[0])[0]
+          target_subfolder = os.path.join(args.extract_dir, subfolder)
+          os.makedirs(target_subfolder, exist_ok=True)
+          with archive.extract_tar(member) as stream:
+            gz_stream = gzip.GzipFile(fileobj=stream) if member.name.endswith('.gz') else stream
+            with tarfile.open(mode='r|*', fileobj=gz_stream) as inner_tar:
+              for inner_member in inner_tar:
+                inner_tar.extract(inner_member, path=target_subfolder)
+          if args.list:
+            print(f"Extracted {member.name} -> {target_subfolder}")
+        else:
+          archive.tar.extract(member, path=args.extract_dir)
+          if args.list:
+            print(f"Extracted {member.name}")
 
-  def seek(self, offset, whence=os.SEEK_SET):
-    if whence == os.SEEK_END:
-      offset += self.size
-    elif whence == os.SEEK_CUR:
-      offset += self.tell()
-    assert offset >= 0
-    assert offset <= self.size
-    self._init(offset // 16)
-    remaining = offset % 16
-    if remaining > 0:
-      self._buf = self._decrypt(1)[remaining:]
+    # Output archive creation mode
+    if output_file:
+      with tarfile.open(fileobj=output_file, mode='w', format=archive.tar.format,
+                        encoding=archive.tar.encoding,
+                        pax_headers=archive.tar.pax_headers) as output_tar:
+        for member in members:
+          if args.list:
+            print(member.name)
 
-  def tell(self):
-    return self._file.tell() - self._start - 16 - len(self._buf)
+          norm_name = os.path.normpath(member.name).replace('\\', '/').lstrip('./')
 
+          if norm_name.endswith('backup.json'):
+            f = archive.tar.extractfile(member)
+            manifest = json.load(f)
+            manifest['protected'] = False
+            manifest.pop('crypto', None)
+            if not args.compressed:
+              manifest['compressed'] = False
+            manifest_bytes = json.dumps(manifest, indent=2).encode('utf-8')
+            info = tarfile.TarInfo(name=member.name)
+            info.size = len(manifest_bytes)
+            info.mtime = member.mtime
+            info.mode = member.mode
+            output_tar.addfile(info, io.BytesIO(manifest_bytes))
 
-class TarConverter:
-  def __init__(self, input_file):
-    self._input_file = input_file
+          elif member.name.endswith(('.tar.gz', '.tar')):
+            with archive.extract_tar(member) as stream:
+              if not args.compressed and member.name.endswith('.gz'):
+                # Decompress inner tar for backup deduplication
+                out_name = os.path.splitext(member.name)[0]
+                info = tarfile.TarInfo(name=out_name)
+                info.mtime = member.mtime
+                info.mode = member.mode
 
-  def __enter__(self):
-    self._input_tar = tarfile.open(fileobj=self._input_file)
-    return self
+                # Write placeholder header and record offset
+                header_pos = output_file.tell()
+                info.size = 0
+                buf = info.tobuf(output_tar.format, output_tar.encoding, output_tar.errors)
+                output_file.write(buf)
+                output_tar.offset += len(buf)
 
-  def __exit__(self, exc_type, exc_value, traceback):
-    self._input_tar.close()
+                # Stream decompressed content and track total bytes
+                gz_stream = gzip.GzipFile(fileobj=stream)
+                bytes_written = 0
+                while True:
+                  chunk = gz_stream.read(1024 * 1024)
+                  if not chunk:
+                    break
+                  output_file.write(chunk)
+                  bytes_written += len(chunk)
 
-  def extract(self, path):
-    found = None
-    for info in self._input_tar.getmembers():
-      if os.path.normpath(info.name) == path:
-        found = info
-    if found is None:
-      return None
-    return self._input_tar.extractfile(info)
+                # Pad to tar 512-byte block
+                rem = bytes_written % tarfile.BLOCKSIZE
+                pad_size = (tarfile.BLOCKSIZE - rem) if rem > 0 else 0
+                if pad_size > 0:
+                  output_file.write(tarfile.NUL * pad_size)
+                end_pos = output_file.tell()
 
-  def convert(self, output_file):
-    with tarfile.open(fileobj=output_file, mode='w', format=self._input_tar.format,
-                      encoding=self._input_tar.encoding,
-                      pax_headers=self._input_tar.pax_headers) as output_tar:
-      for input_member_info in self._input_tar.getmembers():
-        input_member_file = self._input_tar.extractfile(input_member_info)
-        for output_member in self.convert_member(input_member_info, input_member_file):
-          output_tar.addfile(*output_member)
+                # Seek back and rewrite header with actual size
+                info.size = bytes_written
+                output_file.seek(header_pos)
+                output_file.write(info.tobuf(output_tar.format, output_tar.encoding, output_tar.errors))
+                output_file.seek(end_pos)
+                output_tar.offset += bytes_written + pad_size
+                output_tar.members.append(info)
 
-  def convert_member(self, info, file):
-    yield info, file
+              else:
+                # Keep subarchive compressed
+                info = tarfile.TarInfo(name=member.name)
+                info.size = stream.plaintext_size
+                info.mtime = member.mtime
+                info.mode = member.mode
+                reader = ProgressReader(stream, total_size=stream.plaintext_size, name=member.name)
+                output_tar.addfile(info, reader)
+                if sys.stdout.isatty():
+                  sys.stdout.write("\n")
+                  sys.stdout.flush()
 
-
-class OuterTarConverter(TarConverter):
-  def __init__(self, args, input_file):
-    super().__init__(input_file)
-    self._args = args
-
-  def __enter__(self):
-    super().__enter__()
-    self._manifest = json.load(self.extract('backup.json'))
-    assert self._manifest['version'] == 2, 'Only manifest version 2 is supported.'
-    if self._manifest['protected']:
-      assert self._manifest['crypto'] == 'aes128', 'Only AES-128 encryption is supported.'
-    return self
-
-  def convert_member(self, info, file):
-    if self._args.list:
-      print(info.name)
-
-    if os.path.normpath(info.name) == 'backup.json':
-      manifest = json.load(file)
-      manifest['protected'] = False
-      if not self._args.compressed:
-        manifest['compressed'] = False
-      manifest = json.dumps(manifest).encode()
-      info.size = len(manifest)
-      file = io.BytesIO(manifest)
-    elif '.tar' in info.name:
-      if self._manifest['protected']:
-        # Secure Tar, so we need to decrypt.
-        file = AesFile(self._args.password, file)
-        info.size = file.size
-      if info.name.endswith('.gz') and not self._args.compressed:
-        # Compressed, so we need to decompress for backup deduplication.
-        info.name = os.path.splitext(info.name)[0]
-        file.seek(-4, os.SEEK_END)
-        info.size = int.from_bytes(file.read(4), 'little')
-        file.seek(0)
-        file = gzip.GzipFile(mode='r', fileobj=file)
-    yield info, file
+          else:
+            f = archive.tar.extractfile(member)
+            if f:
+              output_tar.addfile(member, f)
 
 
 def main(args):
-  with args.input as input, OuterTarConverter(args, input) as outer_tar:
-    with args.output as output:
+  input_filename = args.input.name
+  output_filename = args.output.name if args.output else None
+
+  try:
+    convert_backup(args)
+  except Exception as error:
+    if output_filename and os.path.exists(output_filename):
       try:
-        outer_tar.convert(output)
-      except Exception as error:
-        raise RuntimeError('Tar member conversion failed, check the encryption key.') from error
+        args.output.close()
+        os.remove(output_filename)
+      except Exception:
+        pass
+    raise RuntimeError('Tar conversion failed, check the encryption key.') from error
+
   if args.delete:
-    os.remove(args.input.name)
-  if args.replace:
-    shutil.move(args.output.name, args.input.name)
+    os.remove(input_filename)
+  if args.replace and output_filename:
+    shutil.move(output_filename, input_filename)
 
 
 if __name__ == '__main__':
