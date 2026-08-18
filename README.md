@@ -12,21 +12,31 @@ Let's fix it!
 
 ## How?
 
-Download the [script](https://raw.githubusercontent.com/azzieg/borgify-ha-backup/main/borgify-ha-backup.py), make it executable and run it. It was tested on Mac and Linux, but I see no reason why it wouldn't run on Windows.
+Download the [script](https://raw.githubusercontent.com/azzieg/borgify-ha-backup/main/borgify-ha-backup.py), make it executable and run it. It was tested on Mac, Linux, and Windows.
 
 ```
-./borgify-ha-backup.py -i automatic_backup_2025_1_4.tar -o decrypted_backup_2025_1_4.tar
+./borgify-ha-backup.py -i automatic_backup_2026_7_2.tar -o decrypted_backup_2026_7_2.tar
 ```
 
 The tool will ask you for your encryption key. You can also specify it via ```-p YOUR-ENCR-YPIO-NKEY-FROM-SETT-INGS```.
 
-If it complains about missing crypto libraries, run
+Requires Python 3.10+ and the official `securetar` library (supporting SecureTar v1, v2, and v3):
 
 ```
-pip3 install pycryptodome
+pip3 install securetar
 ```
 
 You can validate that the produced tar archive (and other archives embedded in it) open in standard tools.
+
+If you want to keep subarchives compressed as `.tar.gz` (exact Home Assistant unencrypted backup format):
+```
+./borgify-ha-backup.py -i automatic_backup.tar -o decrypted_backup.tar -c -p KEY
+```
+
+Or extract the contents directly to a directory:
+```
+./borgify-ha-backup.py -i automatic_backup.tar -x ./extracted -p KEY
+```
 
 If you're lucky, you might even be able to use the standard Home Assistant mechanism to recover from the resulting archive. That's one of the project goals, but as for anything here - no guarantees.
 
